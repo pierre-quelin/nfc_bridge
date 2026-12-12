@@ -148,6 +148,21 @@ class MqttBridgeClient(
         publishJson("$currentBaseTopic/apdu", json)
     }
 
+    fun publishApduBatchResponse(
+        requestId: String,
+        responsesHex: List<String>,
+        error: String? = null,
+    ) {
+        val json =
+            JSONObject().apply {
+                put("id", requestId)
+                put("rapdus", JSONArray(responsesHex))
+                if (error != null) put("error", error)
+                put("timestamp", System.currentTimeMillis())
+            }
+        publishJson("$currentBaseTopic/apdu", json)
+    }
+
     fun publishPong() {
         val json =
             JSONObject().apply {

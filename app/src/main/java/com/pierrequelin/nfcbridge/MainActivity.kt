@@ -159,6 +159,48 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                     closeActiveCard()
                 }
             }
+            "apdu_batch" -> {
+                val requestId = json.optString("id", "")
+                val apdusArray = json.optJSONArray("apdus")
+                val stopOnError = json.optBoolean("stopOnError", true)
+                val isoDep = activeIsoDep
+
+                if (isoDep == null || !isoDep.isConnected) {
+                    mqttBridge.publishApduBatchResponse(requestId, emptyList(), "NO_CARD_PRESENT")
+                    appendLog("BATCH échoué : aucune carte")
+                    return
+                }
+
+                if (apdusArray == null || apdusArray.length() == 0) {
+                    mqttBridge.publishApduBatchResponse(requestId, emptyList(), "EMPTY_BATCH")
+                    return
+                }
+
+                val responses = mutableListOf<String>()
+                var batchError: String? = null
+
+                for (i in 0 until apdusArray.length()) {
+                    val capduHex = apdusArray.optString(i, "").replace(" ", "")
+                    try {
+                        val rapduBytes = isoDep.transceive(capduHex.hexToByteArray())
+                        val rapduHex = rapduBytes.toHexString()
+                        responses.add(rapduHex)
+
+                        // Vérification optionnelle du statut ISO-7816 (les 2 derniers octets != 9000)
+                        if (stopOnError && !rapduHex.endsWith("9000")) {
+                            batchError = "SW_ERROR_AT_INDEX_$i"
+                            break
+                        }
+                    } catch (e: Exception) {
+                        batchError = e.message ?: "TRANSCEIVE_ERROR_AT_INDEX_$i"
+                        closeActiveCard()
+                        break
+                    }
+                }
+
+                mqttBridge.publishApduBatchResponse(requestId, responses, batchError)
+                appendLog("BATCH (${responses.size}/${apdusArray.length()}) -> ${batchError ?: "OK"}")
+            }
             "vibrate" -> {
                 val ms = json.optLong("ms", 200L).coerceIn(20L, 2000L)
                 vibrate(ms)

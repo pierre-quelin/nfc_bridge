@@ -6,8 +6,10 @@ import com.hivemq.client.mqtt.datatypes.MqttQos
 import com.hivemq.client.mqtt.mqtt3.Mqtt3AsyncClient
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
-import java.security.SecureRandom
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
@@ -32,7 +34,6 @@ class MqttBridgeClient(
         onStatus("Connexion TLS à $host:$port...", "#F57C00")
         onLog("Tentative de connexion à $host:$port")
 
-        // Déconnexion propre de l'ancien client s'il existe
         client?.disconnect()
 
         try {
@@ -45,12 +46,11 @@ class MqttBridgeClient(
                     .serverPort(port)
                     .automaticReconnectWithDefaultConfig()
 
-            // Active TLS si port standard sécurisé (8883) ou différent de 1883
             if (port != 1883) {
+                val tmf = loadCustomCaOrFallback()
                 builder
                     .sslConfig()
-                    .trustManagerFactory(createPermissiveTrustManagerFactory())
-                    .hostnameVerifier { _, _ -> true }
+                    .trustManagerFactory(tmf)
                     .applySslConfig()
             }
 
@@ -105,18 +105,47 @@ class MqttBridgeClient(
             }
     }
 
-    fun publishTag(
+    fun publishCardPresent(
         uidHex: String,
+        atrHex: String,
         techs: List<String>,
     ) {
         val json =
             JSONObject().apply {
+                put("event", "card_present")
                 put("uid", uidHex)
+                put("atr", atrHex)
                 put("techs", JSONArray(techs))
                 put("timestamp", System.currentTimeMillis())
             }
         publishJson(currentBaseTopic, json)
-        onLog("TAG lu : $uidHex")
+        onLog("Carte détectée : $uidHex (ATR: $atrHex)")
+    }
+
+    fun publishCardRemoved(uidHex: String) {
+        val json =
+            JSONObject().apply {
+                put("event", "card_removed")
+                put("uid", uidHex)
+                put("timestamp", System.currentTimeMillis())
+            }
+        publishJson(currentBaseTopic, json)
+        onLog("Carte retirée : $uidHex")
+    }
+
+    fun publishApduResponse(
+        requestId: String,
+        responseHex: String?,
+        error: String? = null,
+    ) {
+        val json =
+            JSONObject().apply {
+                put("id", requestId)
+                if (responseHex != null) put("rapdu", responseHex)
+                if (error != null) put("error", error)
+                put("timestamp", System.currentTimeMillis())
+            }
+        publishJson("$currentBaseTopic/apdu", json)
     }
 
     fun publishPong() {
@@ -152,7 +181,28 @@ class MqttBridgeClient(
             }
     }
 
-    // Permet d'accepter les certificats auto-signés courants sur les brokers locaux (ex: Mosquitto)
+    private fun loadCustomCaOrFallback(): TrustManagerFactory {
+        val caStream: InputStream = context.resources.openRawResource(R.raw.ca)
+        return caStream.use { stream ->
+            if (stream.available() > 0) {
+                onLog("Chargement du certificat res/raw/ca.crt")
+                val cf = CertificateFactory.getInstance("X.509")
+                val caCert = cf.generateCertificate(stream)
+                val keyStore =
+                    KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                        load(null, null)
+                        setCertificateEntry("ca", caCert)
+                    }
+                TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                    init(keyStore)
+                }
+            } else {
+                onLog("ca.crt vide : mode TLS permissif actif")
+                createPermissiveTrustManagerFactory()
+            }
+        }
+    }
+
     private fun createPermissiveTrustManagerFactory(): TrustManagerFactory {
         val trustAllCerts =
             arrayOf<TrustManager>(
@@ -173,7 +223,7 @@ class MqttBridgeClient(
 
         return object : TrustManagerFactory(
             object : javax.net.ssl.TrustManagerFactorySpi() {
-                override fun engineInit(ks: java.security.KeyStore?) {}
+                override fun engineInit(ks: KeyStore?) {}
 
                 override fun engineInit(spec: javax.net.ssl.ManagerFactoryParameters?) {}
 

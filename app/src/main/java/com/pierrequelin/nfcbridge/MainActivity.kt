@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.nfc.NfcAdapter
 import android.nfc.Tag
+import android.nfc.tech.IsoDep
 import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
@@ -28,6 +29,10 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
 
     private var nfcAdapter: NfcAdapter? = null
     private lateinit var mqttBridge: MqttBridgeClient
+
+    @Volatile
+    private var activeIsoDep: IsoDep? = null
+    private var activeUidHex: String = ""
 
     private lateinit var statusBanner: TextView
     private lateinit var hostInput: EditText
@@ -131,6 +136,29 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
 
     private fun handleCommand(cmd: String, json: JSONObject) {
         when (cmd) {
+            "apdu" -> {
+                val requestId = json.optString("id", "")
+                val capduHex = json.optString("apdu", "").replace(" ", "")
+                val isoDep = activeIsoDep
+
+                if (isoDep == null || !isoDep.isConnected) {
+                    mqttBridge.publishApduResponse(requestId, null, "NO_CARD_PRESENT")
+                    appendLog("APDU échoué : aucune carte")
+                    return
+                }
+
+                try {
+                    val capduBytes = capduHex.hexToByteArray()
+                    val rapduBytes = isoDep.transceive(capduBytes)
+                    val rapduHex = rapduBytes.toHexString()
+                    mqttBridge.publishApduResponse(requestId, rapduHex)
+                    appendLog("APDU >> $capduHex\nAPDU << $rapduHex")
+                } catch (e: Exception) {
+                    mqttBridge.publishApduResponse(requestId, null, e.message ?: "TRANSCEIVE_ERROR")
+                    appendLog("Erreur APDU : ${e.message}")
+                    closeActiveCard()
+                }
+            }
             "vibrate" -> {
                 val ms = json.optLong("ms", 200L).coerceIn(20L, 2000L)
                 vibrate(ms)
@@ -152,20 +180,72 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
     override fun onResume() {
         super.onResume()
         val flags = NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or
-                    NfcAdapter.FLAG_READER_NFC_F or NfcAdapter.FLAG_READER_NFC_V
-        nfcAdapter?.enableReaderMode(this, this, flags, null)
+                    NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS
+        val extras = Bundle().apply {
+            putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 1500)
+        }
+        nfcAdapter?.enableReaderMode(this, this, flags, extras)
     }
 
     override fun onPause() {
         super.onPause()
+        closeActiveCard()
         nfcAdapter?.disableReaderMode(this)
     }
 
     override fun onTagDiscovered(tag: Tag) {
-        vibrate(60L)
-        val uidHex = tag.id.joinToString("") { "%02X".format(it) }
+        closeActiveCard()
+
+        val uidHex = tag.id.toHexString()
         val techs = tag.techList.map { it.substringAfterLast('.') }
-        mqttBridge.publishTag(uidHex, techs)
+        val isoDep = IsoDep.get(tag)
+
+        if (isoDep == null) {
+            appendLog("Tag non ISO-DEP ignoré ($uidHex)")
+            return
+        }
+
+        try {
+            isoDep.connect()
+            isoDep.timeout = 2000 // Timeout de 2 secondes pour les transactions transport (Calypso/DESFire)
+            activeIsoDep = isoDep
+            activeUidHex = uidHex
+
+            // Récupération de l'ATR / Historical Bytes (Type A) ou HiLayerResponse (Type B / Calypso)
+            val atrBytes = isoDep.historicalBytes ?: isoDep.hiLayerResponse ?: ByteArray(0)
+            val atrHex = atrBytes.toHexString()
+
+            vibrate(50L)
+            mqttBridge.publishCardPresent(uidHex, atrHex, techs)
+
+            // Surveillance du retrait de la carte
+            while (isoDep.isConnected) {
+                Thread.sleep(250)
+            }
+        } catch (e: Exception) {
+            appendLog("Fin session carte ($uidHex)")
+        } finally {
+            closeActiveCard()
+        }
+    }
+
+    private fun closeActiveCard() {
+        val current = activeIsoDep
+        if (current != null) {
+            runCatching { current.close() }
+            activeIsoDep = null
+            if (activeUidHex.isNotEmpty()) {
+                mqttBridge.publishCardRemoved(activeUidHex)
+                activeUidHex = ""
+            }
+        }
+    }
+
+    private fun ByteArray.toHexString(): String = joinToString("") { "%02X".format(it) }
+
+    private fun String.hexToByteArray(): ByteArray {
+        check(length % 2 == 0) { "Chaîne hexadécimale invalide" }
+        return chunked(2).map { it.toInt(16).toByte() }.toByteArray()
     }
 
     private fun updateBanner(message: String, hexColor: String) {
@@ -180,7 +260,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         runOnUiThread {
             val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
             recentLogs.addFirst("[$time] $entry")
-            if (recentLogs.size > 8) recentLogs.removeLast()
+            if (recentLogs.size > 10) recentLogs.removeLast()
             logView.text = recentLogs.joinToString("\n")
         }
     }

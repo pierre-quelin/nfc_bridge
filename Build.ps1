@@ -1,4 +1,5 @@
 param([string]$Task = "assembleDebug")
 $ErrorActionPreference = "Stop"
-.\gradlew.bat $Task
+$cmd = if (Test-Path ".\gradlew.bat") { ".\gradlew.bat" } else { "gradle" }
+& $cmd $Task
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

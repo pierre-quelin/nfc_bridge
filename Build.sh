@@ -1,3 +1,4 @@
 #!/usr/bin/env bash
 set -e
-./gradlew "${1:-assembleDebug}"
+CMD=$( [ -x "./gradlew" ] && echo "./gradlew" || echo "gradle" )
+$CMD "${1:-assembleDebug}"

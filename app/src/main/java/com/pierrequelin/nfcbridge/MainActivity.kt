@@ -3,6 +3,7 @@ package com.pierrequelin.nfcbridge
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.nfc.tech.IsoDep
@@ -19,8 +20,10 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONObject
+import java.security.cert.CertificateFactory
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -38,10 +41,19 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
     private lateinit var hostInput: EditText
     private lateinit var portInput: EditText
     private lateinit var topicInput: EditText
+    private lateinit var certStatusLabel: TextView
     private lateinit var logView: TextView
 
     private val recentLogs = ArrayDeque<String>()
     private val prefs by lazy { getSharedPreferences("nfc_bridge_prefs", Context.MODE_PRIVATE) }
+
+    private val importCertLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            importCertificateFromUri(uri)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,15 +94,69 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         }
         root.addView(statusBanner)
 
-        hostInput = createInput("IP / Hôte Broker", prefs.getString("host", "192.168.1.50")!!)
-        portInput = createInput("Port TLS", prefs.getInt("port", 8883).toString(), InputType.TYPE_CLASS_NUMBER)
-        topicInput = createInput("Topic de base MQTT", prefs.getString("topic", "foundation/nfc/tag")!!)
-        root.addView(hostInput)
-        root.addView(portInput)
-        root.addView(topicInput)
+        hostInput = addLabeledInput(
+            parent = root,
+            labelText = "IP / Hôte du Broker MQTT",
+            hintText = "ex: 192.168.1.50",
+            defaultVal = prefs.getString("host", "192.168.1.50")!!
+        )
+
+        portInput = addLabeledInput(
+            parent = root,
+            labelText = "Port TLS",
+            hintText = "ex: 8883",
+            defaultVal = prefs.getInt("port", 8883).toString(),
+            type = InputType.TYPE_CLASS_NUMBER
+        )
+
+        topicInput = addLabeledInput(
+            parent = root,
+            labelText = "Path (Topic de base MQTT)",
+            hintText = "ex: foundation/nfc/tag",
+            defaultVal = prefs.getString("topic", "foundation/nfc/tag")!!
+        )
+
+        certStatusLabel = TextView(this).apply {
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 24, 0, 8)
+        }
+        updateCertLabel()
+        root.addView(certStatusLabel)
+
+        val certButtonsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        certButtonsRow.addView(Button(this).apply {
+            text = "Importer ca.crt"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                importCertLauncher.launch(arrayOf("*/*"))
+            }
+        })
+
+        certButtonsRow.addView(Button(this).apply {
+            text = "Effacer"
+            setOnClickListener {
+                prefs.edit().remove("custom_ca_pem").apply()
+                updateCertLabel()
+                appendLog("Certificat importé supprimé")
+                reconnect()
+            }
+        })
+
+        root.addView(certButtonsRow)
 
         root.addView(Button(this).apply {
             text = "Enregistrer & Connecter (TLS)"
+            val params = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 16
+            }
+            layoutParams = params
             setOnClickListener {
                 prefs.edit()
                     .putString("host", hostInput.text.toString().trim())
@@ -118,13 +184,56 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         setContentView(ScrollView(this).apply { addView(root) })
     }
 
-    private fun createInput(hintText: String, defaultVal: String, type: Int = InputType.TYPE_CLASS_TEXT) =
-        EditText(this).apply {
+    private fun addLabeledInput(
+        parent: LinearLayout,
+        labelText: String,
+        hintText: String,
+        defaultVal: String,
+        type: Int = InputType.TYPE_CLASS_TEXT
+    ): EditText {
+        val label = TextView(this).apply {
+            text = labelText
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#37474F"))
+            setPadding(0, 24, 0, 4)
+        }
+        parent.addView(label)
+
+        val editText = EditText(this).apply {
             hint = hintText
             setText(defaultVal)
             inputType = type
             setSingleLine(true)
         }
+        parent.addView(editText)
+        return editText
+    }
+    private fun importCertificateFromUri(uri: Uri) {
+        runCatching {
+            val pemContent = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                ?: throw IllegalArgumentException("Impossible de lire le fichier")
+
+            CertificateFactory.getInstance("X.509").generateCertificate(pemContent.byteInputStream())
+
+            prefs.edit().putString("custom_ca_pem", pemContent).apply()
+            updateCertLabel()
+            appendLog("Certificat CA importé avec succès")
+            reconnect()
+        }.onFailure { e ->
+            appendLog("Erreur import certificat : ${e.message}")
+            updateBanner("Certificat invalide", "#B00020")
+        }
+    }
+
+    private fun updateCertLabel() {
+        val hasCustom = !prefs.getString("custom_ca_pem", null).isNullOrBlank()
+        certStatusLabel.text = if (hasCustom) {
+            "Certificat TLS : Importé (actif)"
+        } else {
+            "Certificat TLS : Aucun (mode permissif)"
+        }
+    }
 
     private fun reconnect() {
         mqttBridge.connect(
@@ -186,7 +295,6 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                         val rapduHex = rapduBytes.toHexString()
                         responses.add(rapduHex)
 
-                        // Vérification optionnelle du statut ISO-7816 (les 2 derniers octets != 9000)
                         if (stopOnError && !rapduHex.endsWith("9000")) {
                             batchError = "SW_ERROR_AT_INDEX_$i"
                             break
@@ -249,18 +357,16 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
 
         try {
             isoDep.connect()
-            isoDep.timeout = 2000 // Timeout de 2 secondes pour les transactions transport (Calypso/DESFire)
+            isoDep.timeout = 2000
             activeIsoDep = isoDep
             activeUidHex = uidHex
 
-            // Récupération de l'ATR / Historical Bytes (Type A) ou HiLayerResponse (Type B / Calypso)
             val atrBytes = isoDep.historicalBytes ?: isoDep.hiLayerResponse ?: ByteArray(0)
             val atrHex = atrBytes.toHexString()
 
             vibrate(50L)
             mqttBridge.publishCardPresent(uidHex, atrHex, techs)
 
-            // Surveillance du retrait de la carte
             while (isoDep.isConnected) {
                 Thread.sleep(250)
             }

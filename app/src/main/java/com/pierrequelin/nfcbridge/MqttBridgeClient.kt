@@ -197,24 +197,43 @@ class MqttBridgeClient(
     }
 
     private fun loadCustomCaOrFallback(): TrustManagerFactory {
+        val prefs = context.getSharedPreferences("nfc_bridge_prefs", Context.MODE_PRIVATE)
+        val importedCaPem = prefs.getString("custom_ca_pem", null)
+
+        // 1. Priorité au certificat importé depuis le téléphone
+        if (!importedCaPem.isNullOrBlank()) {
+            return runCatching {
+                onLog("Chargement du certificat importé")
+                buildTrustManagerFactoryFromStream(importedCaPem.byteInputStream())
+            }.getOrElse { e ->
+                onLog("Certificat importé invalide (${e.message}), repli...")
+                createPermissiveTrustManagerFactory()
+            }
+        }
+
+        // 2. Sinon, vérification de res/raw/ca.crt
         val caStream: InputStream = context.resources.openRawResource(R.raw.ca)
         return caStream.use { stream ->
             if (stream.available() > 0) {
                 onLog("Chargement du certificat res/raw/ca.crt")
-                val cf = CertificateFactory.getInstance("X.509")
-                val caCert = cf.generateCertificate(stream)
-                val keyStore =
-                    KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-                        load(null, null)
-                        setCertificateEntry("ca", caCert)
-                    }
-                TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-                    init(keyStore)
-                }
+                buildTrustManagerFactoryFromStream(stream)
             } else {
-                onLog("ca.crt vide : mode TLS permissif actif")
+                onLog("Aucun certificat CA : mode TLS permissif actif")
                 createPermissiveTrustManagerFactory()
             }
+        }
+    }
+
+    private fun buildTrustManagerFactoryFromStream(stream: InputStream): TrustManagerFactory {
+        val cf = CertificateFactory.getInstance("X.509")
+        val caCert = cf.generateCertificate(stream)
+        val keyStore =
+            KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                load(null, null)
+                setCertificateEntry("ca", caCert)
+            }
+        return TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+            init(keyStore)
         }
     }
 

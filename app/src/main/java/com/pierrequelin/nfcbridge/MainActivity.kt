@@ -1,8 +1,10 @@
 package com.pierrequelin.nfcbridge
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.nfc.NfcAdapter
 import android.nfc.Tag
@@ -14,14 +16,23 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import com.pierrequelin.nfcbridge.bridge.IBridgeTransport
+import com.pierrequelin.nfcbridge.bridge.IIsoDepSession
+import com.pierrequelin.nfcbridge.bridge.LanTlsTransport
+import com.pierrequelin.nfcbridge.bridge.NfcBridgeDispatcher
+import com.pierrequelin.nfcbridge.bridge.UsbAoaTransport
 import org.json.JSONObject
 import java.security.cert.CertificateFactory
 import java.text.SimpleDateFormat
@@ -30,14 +41,25 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
 
+    enum class TransportMode(val label: String) {
+        LAN_TLS("LAN TLS (NDJSON v1)"),
+        USB_AOA("USB AOA 2.0 (sans root)"),
+        MQTT_LEGACY("MQTT TLS (Legacy)")
+    }
+
     private var nfcAdapter: NfcAdapter? = null
     private lateinit var mqttBridge: MqttBridgeClient
+
+    private var activeBridgeTransport: IBridgeTransport? = null
+    private var dispatcher: NfcBridgeDispatcher? = null
 
     @Volatile
     private var activeIsoDep: IsoDep? = null
     private var activeUidHex: String = ""
 
     private lateinit var statusBanner: TextView
+    private lateinit var lanIdentityLabel: TextView
+    private lateinit var modeSpinner: Spinner
     private lateinit var hostInput: EditText
     private lateinit var portInput: EditText
     private lateinit var topicInput: EditText
@@ -67,7 +89,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             clientId = "android-a10-nfc",
             onStatus = ::updateBanner,
             onLog = ::appendLog,
-            onCommand = ::handleCommand
+            onCommand = ::handleMqttCommand
         )
 
         if (nfcAdapter == null) {
@@ -75,6 +97,35 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         } else {
             reconnect()
         }
+        handleUsbIntentIfPresent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleUsbIntentIfPresent(intent)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopBridgeTransport()
+    }
+
+    private fun handleUsbIntentIfPresent(intent: Intent?) {
+        if (intent?.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED) {
+            val usbTransport = activeBridgeTransport as? UsbAoaTransport
+            if (usbTransport != null) {
+                usbTransport.onAccessoryAttachedIntent(intent)
+            } else {
+                prefs.edit().putString("mode", TransportMode.USB_AOA.name).apply()
+                modeSpinner.setSelection(TransportMode.USB_AOA.ordinal)
+                reconnect()
+            }
+        }
+    }
+
+    private fun currentMode(): TransportMode {
+        val raw = prefs.getString("mode", TransportMode.LAN_TLS.name)
+        return runCatching { TransportMode.valueOf(raw!!) }.getOrDefault(TransportMode.LAN_TLS)
     }
 
     private fun buildUi() {
@@ -94,18 +145,63 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         }
         root.addView(statusBanner)
 
+        lanIdentityLabel = TextView(this).apply {
+            text = ""
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#263238"))
+            setBackgroundColor(Color.parseColor("#ECEFF1"))
+            setPadding(20, 14, 20, 14)
+            visibility = View.GONE
+        }
+        root.addView(lanIdentityLabel)
+
+        root.addView(TextView(this).apply {
+            text = "Mode de transport"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#37474F"))
+            setPadding(0, 24, 0, 4)
+        })
+
+        modeSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                TransportMode.entries.map { it.label }
+            )
+            setSelection(currentMode().ordinal)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    val chosen = TransportMode.entries[position]
+                    if (chosen != currentMode()) {
+                        prefs.edit().putString("mode", chosen.name).apply()
+                        reconnect()
+                    }
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+        }
+        root.addView(modeSpinner)
+
         hostInput = addLabeledInput(
             parent = root,
-            labelText = "IP / Hôte du Broker MQTT",
+            labelText = "Hôte (MQTT) / Service mDNS (LAN)",
             hintText = "ex: 192.168.1.50",
             defaultVal = prefs.getString("host", "192.168.1.50")!!
         )
 
         portInput = addLabeledInput(
             parent = root,
-            labelText = "Port TLS",
-            hintText = "ex: 8883",
-            defaultVal = prefs.getInt("port", 8883).toString(),
+            labelText = "Port (9443 LAN / 8883 MQTT)",
+            hintText = "ex: 9443",
+            defaultVal = prefs.getInt("port", 9443).toString(),
             type = InputType.TYPE_CLASS_NUMBER
         )
 
@@ -149,7 +245,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         root.addView(certButtonsRow)
 
         root.addView(Button(this).apply {
-            text = "Enregistrer & Connecter (TLS)"
+            text = "Enregistrer & Connecter"
             val params = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -160,7 +256,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             setOnClickListener {
                 prefs.edit()
                     .putString("host", hostInput.text.toString().trim())
-                    .putInt("port", portInput.text.toString().toIntOrNull() ?: 8883)
+                    .putInt("port", portInput.text.toString().toIntOrNull() ?: 9443)
                     .putString("topic", topicInput.text.toString().trim())
                     .apply()
                 reconnect()
@@ -209,6 +305,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         parent.addView(editText)
         return editText
     }
+
     private fun importCertificateFromUri(uri: Uri) {
         runCatching {
             val pemContent = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
@@ -231,19 +328,84 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         certStatusLabel.text = if (hasCustom) {
             "Certificat TLS : Importé (actif)"
         } else {
-            "Certificat TLS : Aucun (mode permissif)"
+            "Certificat TLS : Aucun (TOFU / permissif)"
         }
     }
 
-    private fun reconnect() {
-        mqttBridge.connect(
-            host = hostInput.text.toString().trim(),
-            port = portInput.text.toString().toIntOrNull() ?: 8883,
-            baseTopic = topicInput.text.toString().trim()
-        )
+    private fun stopBridgeTransport() {
+        dispatcher?.shutdown()
+        dispatcher = null
+        activeBridgeTransport?.close()
+        activeBridgeTransport = null
     }
 
-    private fun handleCommand(cmd: String, json: JSONObject) {
+    private fun reconnect() {
+        stopBridgeTransport()
+        val mode = currentMode()
+        val port = portInput.text.toString().toIntOrNull() ?: 9443
+
+        when (mode) {
+            TransportMode.LAN_TLS -> {
+                val lan = LanTlsTransport(
+                    context = this,
+                    port = port,
+                    onIdentityReady = { ip, pairingCode, fingerprint ->
+                        runOnUiThread {
+                            lanIdentityLabel.visibility = View.VISIBLE
+                            lanIdentityLabel.text =
+                                "IP LAN : $ip:$port\n" +
+                                "Code appairage : $pairingCode\n" +
+                                "SHA-256 : $fingerprint"
+                        }
+                        appendLog("Empreinte TLS : $fingerprint")
+                    },
+                    onLog = ::appendLog
+                )
+                startBridgeTransport(lan)
+            }
+            TransportMode.USB_AOA -> {
+                lanIdentityLabel.visibility = View.GONE
+                val usb = UsbAoaTransport(
+                    context = this,
+                    onLog = ::appendLog
+                )
+                startBridgeTransport(usb)
+            }
+            TransportMode.MQTT_LEGACY -> {
+                lanIdentityLabel.visibility = View.GONE
+                mqttBridge.connect(
+                    host = hostInput.text.toString().trim(),
+                    port = port,
+                    baseTopic = topicInput.text.toString().trim()
+                )
+            }
+        }
+    }
+
+    private fun startBridgeTransport(transport: IBridgeTransport) {
+        activeBridgeTransport = transport
+        transport.setStateHandler { connected, label ->
+            updateBanner(label, if (connected) "#2E7D32" else "#F57C00")
+        }
+        dispatcher = NfcBridgeDispatcher(
+            transport = transport,
+            onFeedback = { colorHex, statusText, vibrateMs ->
+                if (statusText != null || colorHex != null) {
+                    updateBanner(
+                        statusText ?: statusBanner.text.toString(),
+                        colorHex ?: "#455A64"
+                    )
+                }
+                if (vibrateMs != null) {
+                    vibrate(vibrateMs)
+                }
+            },
+            onLog = ::appendLog
+        )
+        transport.open()
+    }
+
+    private fun handleMqttCommand(cmd: String, json: JSONObject) {
         when (cmd) {
             "apdu" -> {
                 val requestId = json.optString("id", "")
@@ -330,7 +492,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
     override fun onResume() {
         super.onResume()
         val flags = NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or
-                    NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS
+            NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS
         val extras = Bundle().apply {
             putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 1500)
         }
@@ -365,7 +527,27 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             val atrHex = atrBytes.toHexString()
 
             vibrate(50L)
-            mqttBridge.publishCardPresent(uidHex, atrHex, techs)
+
+            val bridgeDispatcher = dispatcher
+            if (bridgeDispatcher != null) {
+                val techWire = if (techs.any { it.contains("NfcB", ignoreCase = true) }) {
+                    "iso14443b"
+                } else {
+                    "iso14443a"
+                }
+                bridgeDispatcher.attachCard(
+                    uidHex = uidHex,
+                    techWire = techWire,
+                    atsHex = atrHex,
+                    session = object : IIsoDepSession {
+                        override val isConnected: Boolean get() = isoDep.isConnected
+                        override fun transceive(apdu: ByteArray): ByteArray = isoDep.transceive(apdu)
+                        override fun close() = isoDep.close()
+                    }
+                )
+            } else {
+                mqttBridge.publishCardPresent(uidHex, atrHex, techs)
+            }
 
             while (isoDep.isConnected) {
                 Thread.sleep(250)
@@ -378,6 +560,13 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
     }
 
     private fun closeActiveCard() {
+        val bridgeDispatcher = dispatcher
+        if (bridgeDispatcher != null) {
+            bridgeDispatcher.detachCard()
+            activeIsoDep = null
+            activeUidHex = ""
+            return
+        }
         val current = activeIsoDep
         if (current != null) {
             runCatching { current.close() }

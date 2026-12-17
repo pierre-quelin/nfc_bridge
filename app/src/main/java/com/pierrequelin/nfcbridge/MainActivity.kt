@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.nfc.NfcAdapter
@@ -15,7 +16,9 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.text.InputType
+import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.AdapterView
@@ -28,6 +31,8 @@ import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.pierrequelin.nfcbridge.bridge.IBridgeTransport
 import com.pierrequelin.nfcbridge.bridge.IIsoDepSession
 import com.pierrequelin.nfcbridge.bridge.LanTlsTransport
@@ -60,11 +65,17 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
     private lateinit var statusBanner: TextView
     private lateinit var lanIdentityLabel: TextView
     private lateinit var modeSpinner: Spinner
+    private lateinit var lanSection: LinearLayout
+    private lateinit var usbSection: TextView
+    private lateinit var mqttSection: LinearLayout
+    private lateinit var lanPortInput: EditText
     private lateinit var hostInput: EditText
-    private lateinit var portInput: EditText
+    private lateinit var mqttPortInput: EditText
     private lateinit var topicInput: EditText
     private lateinit var certStatusLabel: TextView
+    private lateinit var saveConnectButton: Button
     private lateinit var logView: TextView
+    private lateinit var logScrollView: ScrollView
 
     private val recentLogs = ArrayDeque<String>()
     private val prefs by lazy { getSharedPreferences("nfc_bridge_prefs", Context.MODE_PRIVATE) }
@@ -118,6 +129,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             } else {
                 prefs.edit().putString("mode", TransportMode.USB_AOA.name).apply()
                 modeSpinner.setSelection(TransportMode.USB_AOA.ordinal)
+                updateModeFieldsVisibility(TransportMode.USB_AOA)
                 reconnect()
             }
         }
@@ -128,30 +140,70 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         return runCatching { TransportMode.valueOf(raw!!) }.getOrDefault(TransportMode.LAN_TLS)
     }
 
-    private fun buildUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(36, 48, 36, 36)
+    private fun Int.dp(): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP,
+        this.toFloat(),
+        resources.displayMetrics
+    ).toInt()
+
+    private fun roundedBox(fillColor: String, strokeColor: String, radiusDp: Int = 8): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusDp.dp().toFloat()
+            setColor(Color.parseColor(fillColor))
+            setStroke(1.dp(), Color.parseColor(strokeColor))
         }
+    }
+
+    private fun buildUi() {
+        supportActionBar?.hide()
+
+        val outerContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F5F7FA"))
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(outerContainer) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+
+        val headerTitle = TextView(this).apply {
+            text = "NFC Bridge"
+            textSize = 19f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#181C20"))
+            setPadding(16.dp(), 12.dp(), 16.dp(), 12.dp())
+        }
+        outerContainer.addView(headerTitle)
 
         statusBanner = TextView(this).apply {
             text = "Initialisation..."
-            textSize = 16f
+            textSize = 15f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(24, 32, 24, 32)
+            setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
             setBackgroundColor(Color.parseColor("#455A64"))
         }
-        root.addView(statusBanner)
+        outerContainer.addView(statusBanner)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16.dp(), 14.dp(), 16.dp(), 16.dp())
+        }
 
         lanIdentityLabel = TextView(this).apply {
             text = ""
             textSize = 12f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#263238"))
-            setBackgroundColor(Color.parseColor("#ECEFF1"))
-            setPadding(20, 14, 20, 14)
+            setTextColor(Color.parseColor("#1C242B"))
+            background = roundedBox("#ECEFF1", "#B0BEC5")
+            setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
             visibility = View.GONE
         }
         root.addView(lanIdentityLabel)
@@ -160,17 +212,20 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             text = "Mode de transport"
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#37474F"))
-            setPadding(0, 24, 0, 4)
+            setTextColor(Color.parseColor("#1C242B"))
+            setPadding(0, 10.dp(), 0, 6.dp())
         })
 
         modeSpinner = Spinner(this).apply {
+            background = roundedBox("#FFFFFF", "#B0BEC5")
+            minimumHeight = 48.dp()
+            setPadding(8.dp(), 4.dp(), 8.dp(), 4.dp())
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
                 TransportMode.entries.map { it.label }
             )
-            setSelection(currentMode().ordinal)
+            setSelection(currentMode().ordinal, false)
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(
                     parent: AdapterView<*>?,
@@ -178,7 +233,9 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                     position: Int,
                     id: Long
                 ) {
+                    (view as? TextView)?.setTextColor(Color.parseColor("#1C242B"))
                     val chosen = TransportMode.entries[position]
+                    updateModeFieldsVisibility(chosen)
                     if (chosen != currentMode()) {
                         prefs.edit().putString("mode", chosen.name).apply()
                         reconnect()
@@ -190,23 +247,51 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         }
         root.addView(modeSpinner)
 
+        lanSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        lanPortInput = addLabeledInput(
+            parent = lanSection,
+            labelText = "Port d'écoute LAN TLS (NDJSON v1)",
+            hintText = "ex: 9443",
+            defaultVal = prefs.getInt("lan_port", prefs.getInt("port", 9443)).toString(),
+            type = InputType.TYPE_CLASS_NUMBER
+        )
+        root.addView(lanSection)
+
+        usbSection = TextView(this).apply {
+            text = "Connexion directe par câble USB (AOA 2.0) : aucun paramètre réseau ni certificat requis."
+            textSize = 13f
+            setTextColor(Color.parseColor("#1C242B"))
+            background = roundedBox("#E8F5E9", "#A5D6A7")
+            setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 12.dp()
+            }
+        }
+        root.addView(usbSection)
+
+        mqttSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
         hostInput = addLabeledInput(
-            parent = root,
-            labelText = "Hôte (MQTT) / Service mDNS (LAN)",
+            parent = mqttSection,
+            labelText = "Hôte du broker MQTT",
             hintText = "ex: 192.168.1.50",
             defaultVal = prefs.getString("host", "192.168.1.50")!!
         )
-
-        portInput = addLabeledInput(
-            parent = root,
-            labelText = "Port (9443 LAN / 8883 MQTT)",
-            hintText = "ex: 9443",
-            defaultVal = prefs.getInt("port", 9443).toString(),
+        mqttPortInput = addLabeledInput(
+            parent = mqttSection,
+            labelText = "Port MQTT TLS",
+            hintText = "ex: 8883",
+            defaultVal = prefs.getInt("mqtt_port", 8883).toString(),
             type = InputType.TYPE_CLASS_NUMBER
         )
-
         topicInput = addLabeledInput(
-            parent = root,
+            parent = mqttSection,
             labelText = "Path (Topic de base MQTT)",
             hintText = "ex: foundation/nfc/tag",
             defaultVal = prefs.getString("topic", "foundation/nfc/tag")!!
@@ -215,23 +300,24 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         certStatusLabel = TextView(this).apply {
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, 24, 0, 8)
+            setTextColor(Color.parseColor("#1C242B"))
+            setPadding(0, 12.dp(), 0, 6.dp())
         }
         updateCertLabel()
-        root.addView(certStatusLabel)
+        mqttSection.addView(certStatusLabel)
 
         val certButtonsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-
         certButtonsRow.addView(Button(this).apply {
             text = "Importer ca.crt"
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = 8.dp()
+            }
             setOnClickListener {
                 importCertLauncher.launch(arrayOf("*/*"))
             }
         })
-
         certButtonsRow.addView(Button(this).apply {
             text = "Effacer"
             setOnClickListener {
@@ -241,43 +327,93 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                 reconnect()
             }
         })
+        mqttSection.addView(certButtonsRow)
+        root.addView(mqttSection)
 
-        root.addView(certButtonsRow)
-
-        root.addView(Button(this).apply {
+        saveConnectButton = Button(this).apply {
             text = "Enregistrer & Connecter"
-            val params = LinearLayout.LayoutParams(
+            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = 16
+                topMargin = 14.dp()
             }
-            layoutParams = params
             setOnClickListener {
                 prefs.edit()
+                    .putInt("lan_port", lanPortInput.text.toString().toIntOrNull() ?: 9443)
                     .putString("host", hostInput.text.toString().trim())
-                    .putInt("port", portInput.text.toString().toIntOrNull() ?: 9443)
+                    .putInt("mqtt_port", mqttPortInput.text.toString().toIntOrNull() ?: 8883)
                     .putString("topic", topicInput.text.toString().trim())
                     .apply()
                 reconnect()
             }
-        })
+        }
+        root.addView(saveConnectButton)
 
         root.addView(TextView(this).apply {
-            text = "\nActivité récente :"
+            text = "Activité récente :"
             setTypeface(null, Typeface.BOLD)
-            textSize = 15f
+            setTextColor(Color.parseColor("#1C242B"))
+            textSize = 14f
+            setPadding(0, 16.dp(), 0, 6.dp())
         })
 
         logView = TextView(this).apply {
             text = "En attente..."
-            textSize = 13f
+            textSize = 12f
             typeface = Typeface.MONOSPACE
-            setPadding(0, 16, 0, 0)
+            setTextColor(Color.parseColor("#1C242B"))
         }
-        root.addView(logView)
 
-        setContentView(ScrollView(this).apply { addView(root) })
+        logScrollView = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                170.dp()
+            )
+            background = roundedBox("#FFFFFF", "#B0BEC5")
+            setPadding(10.dp(), 8.dp(), 10.dp(), 8.dp())
+            isVerticalScrollBarEnabled = true
+            setOnTouchListener { v, event ->
+                if (event.action == MotionEvent.ACTION_DOWN || event.action == MotionEvent.ACTION_MOVE) {
+                    v.parent.requestDisallowInterceptTouchEvent(true)
+                } else if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
+                    v.parent.requestDisallowInterceptTouchEvent(false)
+                }
+                false
+            }
+            addView(logView)
+        }
+        root.addView(logScrollView)
+
+        val mainScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            isFillViewport = true
+            addView(root)
+        }
+        outerContainer.addView(mainScroll)
+
+        updateModeFieldsVisibility(currentMode())
+        setContentView(outerContainer)
+    }
+
+    private fun updateModeFieldsVisibility(mode: TransportMode) {
+        lanSection.visibility = if (mode == TransportMode.LAN_TLS) View.VISIBLE else View.GONE
+        lanIdentityLabel.visibility = if (mode == TransportMode.LAN_TLS && lanIdentityLabel.text.isNotEmpty()) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+        usbSection.visibility = if (mode == TransportMode.USB_AOA) View.VISIBLE else View.GONE
+        mqttSection.visibility = if (mode == TransportMode.MQTT_LEGACY) View.VISIBLE else View.GONE
+        saveConnectButton.text = when (mode) {
+            TransportMode.USB_AOA -> "Relancer la détection USB"
+            TransportMode.LAN_TLS -> "Enregistrer & Démarrer LAN TLS"
+            TransportMode.MQTT_LEGACY -> "Enregistrer & Connecter MQTT"
+        }
     }
 
     private fun addLabeledInput(
@@ -291,8 +427,8 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             text = labelText
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#37474F"))
-            setPadding(0, 24, 0, 4)
+            setTextColor(Color.parseColor("#1C242B"))
+            setPadding(0, 12.dp(), 0, 4.dp())
         }
         parent.addView(label)
 
@@ -301,6 +437,11 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             setText(defaultVal)
             inputType = type
             setSingleLine(true)
+            textSize = 14f
+            setTextColor(Color.parseColor("#1C242B"))
+            setHintTextColor(Color.parseColor("#607D8B"))
+            background = roundedBox("#FFFFFF", "#B0BEC5")
+            setPadding(10.dp(), 10.dp(), 10.dp(), 10.dp())
         }
         parent.addView(editText)
         return editText
@@ -342,20 +483,22 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
     private fun reconnect() {
         stopBridgeTransport()
         val mode = currentMode()
-        val port = portInput.text.toString().toIntOrNull() ?: 9443
 
         when (mode) {
             TransportMode.LAN_TLS -> {
+                val port = lanPortInput.text.toString().toIntOrNull() ?: 9443
                 val lan = LanTlsTransport(
                     context = this,
                     port = port,
                     onIdentityReady = { ip, pairingCode, fingerprint ->
                         runOnUiThread {
-                            lanIdentityLabel.visibility = View.VISIBLE
                             lanIdentityLabel.text =
                                 "IP LAN : $ip:$port\n" +
                                 "Code appairage : $pairingCode\n" +
                                 "SHA-256 : $fingerprint"
+                            if (currentMode() == TransportMode.LAN_TLS) {
+                                lanIdentityLabel.visibility = View.VISIBLE
+                            }
                         }
                         appendLog("Empreinte TLS : $fingerprint")
                     },
@@ -373,6 +516,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             }
             TransportMode.MQTT_LEGACY -> {
                 lanIdentityLabel.visibility = View.GONE
+                val port = mqttPortInput.text.toString().toIntOrNull() ?: 8883
                 mqttBridge.connect(
                     host = hostInput.text.toString().trim(),
                     port = port,
@@ -597,7 +741,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         runOnUiThread {
             val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
             recentLogs.addFirst("[$time] $entry")
-            if (recentLogs.size > 10) recentLogs.removeLast()
+            if (recentLogs.size > 50) recentLogs.removeLast()
             logView.text = recentLogs.joinToString("\n")
         }
     }
